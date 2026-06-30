@@ -1,14 +1,4 @@
-<div align="center">
-
-# 🤖 auto-novelist
-
-### 面向长篇小说完成度的 AI 生产系统
-
-[![Version](https://img.shields.io/badge/version-1.0-blue.svg)](https://github.com/junmin-ke/auto-novelist)
-[![LLM](https://img.shields.io/badge/LLM-千问%20Qwen-orange)](https://bailian.console.aliyun.com)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-
-</div>
+# 📖 auto-novelist
 
 让 AI 为你写小说，力争解放你的双手。
 
