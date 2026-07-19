@@ -21,3 +21,6 @@ async def get_db() -> AsyncSession:
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        from app.migrations import run_migrations
+
+        await run_migrations(conn)

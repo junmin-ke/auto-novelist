@@ -19,12 +19,16 @@ export default function DashboardPage() {
   const router = useRouter();
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     api
       .listProjects()
       .then(setProjects)
-      .catch(console.error)
+      .catch((err) => {
+        console.error(err);
+        setLoadError(err instanceof Error ? err.message : "加载项目失败");
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -50,6 +54,16 @@ export default function DashboardPage() {
     return (
       <div className="container mx-auto px-4 py-12 text-center text-muted-foreground max-w-7xl">
         加载中...
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="container mx-auto px-4 py-12 text-center max-w-2xl">
+        <h1 className="text-xl font-semibold mb-3">项目加载失败</h1>
+        <p className="text-sm text-muted-foreground mb-6">{loadError}</p>
+        <Button onClick={() => window.location.reload()}>重试</Button>
       </div>
     );
   }

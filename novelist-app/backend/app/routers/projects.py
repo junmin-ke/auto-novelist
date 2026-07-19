@@ -24,16 +24,22 @@ async def list_projects(db: AsyncSession = Depends(get_db)):
     )
     projects = result.scalars().all()
 
-    items = []
-    for p in projects:
-        # Count completed chapters
+    completed_by_project: dict[int, int] = {}
+    if projects:
         count_result = await db.execute(
-            select(func.count(Chapter.id)).where(
-                Chapter.project_id == p.id,
+            select(Chapter.project_id, func.count(Chapter.id))
+            .where(
+                Chapter.project_id.in_([p.id for p in projects]),
                 Chapter.status == ChapterStatus.completed,
             )
+            .group_by(Chapter.project_id)
         )
-        completed = count_result.scalar() or 0
+        completed_by_project = {
+            project_id: count for project_id, count in count_result.all()
+        }
+
+    items = []
+    for p in projects:
         items.append(
             ProjectListItem(
                 id=p.id,
@@ -41,7 +47,7 @@ async def list_projects(db: AsyncSession = Depends(get_db)):
                 genre=p.genre,
                 status=p.status.value,
                 total_chapters=p.total_chapters,
-                completed_chapters=completed,
+                completed_chapters=completed_by_project.get(p.id, 0),
                 created_at=p.created_at,
                 updated_at=p.updated_at,
             )

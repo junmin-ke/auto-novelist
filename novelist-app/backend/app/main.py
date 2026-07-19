@@ -1,19 +1,32 @@
 """Main FastAPI application."""
 
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import DATA_DIR
-from app.database import init_db
+from app.database import async_session, init_db
 from app.routers import ai, chapters, orchestration, projects
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await init_db()
+    from app.services.skill_executor import restore_orchestration_registry
+
+    async with async_session() as db:
+        await restore_orchestration_registry(db)
+    yield
+
 
 app = FastAPI(
     title="Auto Novelist API",
     description="AI 自动小说创作平台 - 后端 API",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # CORS — allow frontend dev server
@@ -36,11 +49,6 @@ app.include_router(projects.router)
 app.include_router(chapters.router)
 app.include_router(ai.router)
 app.include_router(orchestration.router)
-
-
-@app.on_event("startup")
-async def startup():
-    await init_db()
 
 
 @app.get("/api/health")

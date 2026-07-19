@@ -143,18 +143,96 @@ async def generate_json(
     model: str | None = None,
     max_tokens: int = 4096,
 ) -> dict | list:
-    """Generate and parse JSON response (handles markdown code blocks)."""
+    """Generate and parse JSON response with one repair retry."""
     text = await generate_text(system_prompt, user_message, model, max_tokens)
-    # Try to extract JSON from markdown code blocks
-    if "```json" in text:
-        start = text.index("```json") + 7
-        end = text.index("```", start)
-        text = text[start:end].strip()
-    elif "```" in text:
-        start = text.index("```") + 3
-        end = text.index("```", start)
-        text = text[start:end].strip()
-    return json.loads(text)
+    try:
+        return parse_json_response(text)
+    except ValueError as first_error:
+        repair_prompt = (
+            user_message
+            + "\n\n上一轮输出无法解析为 JSON。请只返回一个合法 JSON 对象或数组，"
+            + "不要使用 Markdown，不要添加解释。"
+        )
+        repaired = await generate_text(system_prompt, repair_prompt, model, max_tokens)
+        try:
+            return parse_json_response(repaired)
+        except ValueError as second_error:
+            raise ValueError(
+                f"Failed to parse LLM JSON response: {second_error}; first error: {first_error}"
+            ) from second_error
+
+
+def parse_json_response(text: str) -> dict | list:
+    """Parse a JSON object/array from model text."""
+    candidate = _extract_json_candidate(text)
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON near char {exc.pos}: {exc.msg}") from exc
+    if not isinstance(parsed, (dict, list)):
+        raise ValueError("JSON response must be an object or array")
+    return parsed
+
+
+def _extract_json_candidate(text: str) -> str:
+    stripped = text.strip()
+    fenced = _extract_fenced_json(stripped)
+    if fenced:
+        stripped = fenced
+
+    if stripped.startswith(("{", "[")):
+        return _balanced_json_prefix(stripped)
+
+    starts = [idx for idx in (stripped.find("{"), stripped.find("[")) if idx >= 0]
+    if not starts:
+        raise ValueError("No JSON object or array found")
+    return _balanced_json_prefix(stripped[min(starts):])
+
+
+def _extract_fenced_json(text: str) -> str | None:
+    fence_start = text.find("```")
+    if fence_start < 0:
+        return None
+    content_start = text.find("\n", fence_start + 3)
+    if content_start < 0:
+        return None
+    fence_end = text.find("```", content_start + 1)
+    if fence_end < 0:
+        return None
+    return text[content_start + 1:fence_end].strip()
+
+
+def _balanced_json_prefix(text: str) -> str:
+    opener = text[0]
+    closer = "}" if opener == "{" else "]"
+    stack = [closer]
+    in_string = False
+    escaped = False
+
+    for index, char in enumerate(text[1:], start=1):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            stack.append("}")
+        elif char == "[":
+            stack.append("]")
+        elif char in ("}", "]"):
+            if not stack or char != stack[-1]:
+                raise ValueError("Mismatched JSON brackets")
+            stack.pop()
+            if not stack:
+                return text[: index + 1].strip()
+
+    raise ValueError("Unclosed JSON object or array")
 
 
 async def generate_with_tools(

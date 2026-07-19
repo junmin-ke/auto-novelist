@@ -4,14 +4,13 @@ import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import Typography from "@tiptap/extension-typography";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 
 interface ChapterEditorProps {
   content: string;
   onUpdate?: (html: string, text: string) => void;
   editable?: boolean;
   placeholder?: string;
-  streamingChunk?: string | null;
 }
 
 export default function ChapterEditor({
@@ -19,10 +18,7 @@ export default function ChapterEditor({
   onUpdate,
   editable = true,
   placeholder = "AI 将在这里逐字生成章节内容...",
-  streamingChunk,
 }: ChapterEditorProps) {
-  const streamingRef = useRef<string | null>(null);
-
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -45,23 +41,6 @@ export default function ChapterEditor({
       }
     },
   });
-
-  // Handle streamed content — append chunks to the end
-  useEffect(() => {
-    if (streamingChunk && editor) {
-      // Append streaming chunk at the current cursor position
-      const { from, to } = editor.state.selection;
-      const isAtEnd = from === to && from >= editor.state.doc.content.size - 2;
-
-      if (isAtEnd) {
-        editor
-          .chain()
-          .focus()
-          .insertContentAt(editor.state.doc.content.size, streamingChunk)
-          .run();
-      }
-    }
-  }, [streamingChunk, editor]);
 
   // Reset content when switching chapters
   useEffect(() => {

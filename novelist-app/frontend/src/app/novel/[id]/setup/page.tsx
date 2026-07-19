@@ -15,8 +15,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, ProjectData } from "@/lib/api";
+import { api, type ProjectData } from "@/lib/api";
 
 // ── Constants ──
 
@@ -164,7 +163,6 @@ export default function SetupPage() {
 
   const [step, setStep] = useState(0);
   const [data, setData] = useState<WizardData>(DEFAULT_DATA);
-  const [project, setProject] = useState<ProjectData | null>(null);
   const [titles, setTitles] = useState<string[]>([]);
   const [generatingTitles, setGeneratingTitles] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -173,7 +171,6 @@ export default function SetupPage() {
   useEffect(() => {
     if (!isNew) {
       api.getProject(parseInt(projectId)).then((p) => {
-        setProject(p);
         setData({
           genre: p.genre || "",
           genre_summary: p.genre_summary || "",

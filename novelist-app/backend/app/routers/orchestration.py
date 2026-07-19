@@ -6,18 +6,23 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.database import async_session, get_db
 from app.models.project import Project
 from app.services.skill_executor import (
-    OrchestrationStatus,
     _orchestration_registry,
+    clear_orchestration_task,
+    get_or_create_orchestration_status,
+    get_orchestration_task,
     get_orchestration_status,
     launch_orchestration,
+    persist_orchestration_status,
+    set_orchestration_task,
+    status_from_record,
 )
+from app.models.project import OrchestrationRun
 
 logger = logging.getLogger(__name__)
 
@@ -66,21 +71,30 @@ async def start_orchestration(
         raise HTTPException(status_code=404, detail="Project not found")
 
     # Check if already running
+    active_task = get_orchestration_task(project_id)
+    if active_task and not active_task.done():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Project {project_id} orchestration is already running",
+        )
+
     existing = _orchestration_registry.get(project_id)
-    if existing and existing.run_status == "running":
+    if existing and existing.run_status in {"starting", "running", "cancelling"}:
         raise HTTPException(
             status_code=409,
             detail=f"Project {project_id} orchestration is already running",
         )
 
     # Initialize status tracker
-    status = OrchestrationStatus(project_id=project_id, run_status="starting")
-    _orchestration_registry[project_id] = status
+    status = get_or_create_orchestration_status(project_id)
+    status.reset_for_start()
+    await persist_orchestration_status(db, status)
 
     # Launch in background
-    asyncio.create_task(
+    task = asyncio.create_task(
         _run_orchestration_task(project_id, data.writing_mode, data.batch_size)
     )
+    set_orchestration_task(project_id, task)
 
     return {
         "status": "started",
@@ -96,6 +110,12 @@ async def start_orchestration(
 async def get_orchestration_status_endpoint(project_id: int):
     """Get the current orchestration status for a project."""
     status = get_orchestration_status(project_id)
+    if not status:
+        async with async_session() as db:
+            record = await db.get(OrchestrationRun, project_id)
+            if record:
+                status = status_from_record(record)
+                _orchestration_registry[project_id] = status
     if not status:
         return OrchestrationStatusResponse(
             project_id=project_id,
@@ -132,9 +152,13 @@ async def stream_orchestration(project_id: int):
     """
     status = _orchestration_registry.get(project_id)
     if not status:
-        # Create a dummy status for idle project
-        status = OrchestrationStatus(project_id=project_id, run_status="idle")
-        _orchestration_registry[project_id] = status
+        async with async_session() as db:
+            record = await db.get(OrchestrationRun, project_id)
+            if record:
+                status = status_from_record(record)
+                _orchestration_registry[project_id] = status
+        if not status:
+            status = get_or_create_orchestration_status(project_id)
 
     async def event_generator():
         # If already completed, send done immediately
@@ -198,6 +222,9 @@ async def cancel_orchestration(project_id: int):
         )
 
     status.cancel_requested = True
+    status.run_status = "cancelling"
+    async with async_session() as db:
+        await persist_orchestration_status(db, status)
     return {"status": "cancelling", "project_id": project_id}
 
 
@@ -213,3 +240,9 @@ async def _run_orchestration_task(
         if status:
             status.run_status = "error"
             status.errors.append(str(e))
+            status.emit("done", message=str(e), status="error")
+            async with async_session() as db:
+                await persist_orchestration_status(db, status)
+    finally:
+        task = asyncio.current_task()
+        clear_orchestration_task(project_id, task)

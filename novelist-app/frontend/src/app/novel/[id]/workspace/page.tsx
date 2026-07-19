@@ -7,13 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
-} from "@/components/ui/sheet";
-import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -45,6 +38,7 @@ export default function WorkspacePage() {
 
   // ── State ──
   const [project, setProject] = useState<ProjectData | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [chapters, setChapters] = useState<ChapterData[]>([]);
   const [characters, setCharacters] = useState<CharacterData[]>([]);
   const [outline, setOutline] = useState<OutlineNodeData[]>([]);
@@ -53,7 +47,7 @@ export default function WorkspacePage() {
 
   // Streaming state
   const [isGenerating, setIsGenerating] = useState(false);
-  const [streamChunk, setStreamChunk] = useState<string | null>(null);
+  const [streamContent, setStreamContent] = useState("");
   const abortRef = useRef<AbortController | null>(null);
 
   // Orchestration state
@@ -109,11 +103,35 @@ export default function WorkspacePage() {
   }, [projectId]);
 
   useEffect(() => {
-    loadProject();
-    loadChapters();
-    loadCharacters();
-    loadOutline();
-  }, [loadProject, loadChapters, loadCharacters, loadOutline]);
+    let cancelled = false;
+    Promise.all([
+      api.getProject(projectId),
+      api.listChapters(projectId),
+      api.listCharacters(projectId).catch(() => []),
+      api.listOutline(projectId).catch(() => []),
+    ]).then(([loadedProject, loadedChapters, loadedCharacters, loadedOutline]) => {
+      if (cancelled) return;
+      setProject(loadedProject);
+      setChapters(loadedChapters);
+      setCharacters(loadedCharacters);
+      setOutline(loadedOutline);
+      const target = loadedChapters.find(
+        (chapter) => chapter.status === "pending" || chapter.status === "in_progress",
+      ) || loadedChapters[0];
+      if (target) {
+        setActiveChapterNum(target.number);
+        setActiveChapter(target);
+        setEditorContent(target.content || "");
+      }
+    }).catch((err) => {
+      if (cancelled) return;
+      console.error(err);
+      setLoadError(err instanceof Error ? err.message : "加载工作台失败");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
 
   // ── Interrupt-resume detection ──
   const isInterrupted =
@@ -144,24 +162,24 @@ export default function WorkspacePage() {
     }
 
     setIsGenerating(true);
-    setStreamChunk(null);
+    setStreamContent("");
 
     const controller = createSSEStream(
       `/projects/${projectId}/chapters/${activeChapterNum}/generate`,
       {},
       (chunk) => {
-        setStreamChunk(chunk);
+        setStreamContent((current) => current + chunk);
       },
-      (data) => {
+      () => {
         setIsGenerating(false);
-        setStreamChunk(null);
+        setStreamContent("");
         // Reload chapters to get updated content
         loadChapters();
       },
       (err) => {
         console.error("Generation error:", err);
         setIsGenerating(false);
-        setStreamChunk(null);
+        setStreamContent("");
       },
     );
 
@@ -171,21 +189,21 @@ export default function WorkspacePage() {
   const handlePolish = () => {
     if (isGenerating) return;
     setIsGenerating(true);
-    setStreamChunk(null);
+    setStreamContent("");
 
     const controller = createSSEStream(
       `/projects/${projectId}/chapters/${activeChapterNum}/polish`,
       {},
-      (chunk) => setStreamChunk(chunk),
+      (chunk) => setStreamContent((current) => current + chunk),
       () => {
         setIsGenerating(false);
-        setStreamChunk(null);
+        setStreamContent("");
         loadChapters();
       },
       (err) => {
         console.error("Polish error:", err);
         setIsGenerating(false);
-        setStreamChunk(null);
+        setStreamContent("");
       },
     );
     abortRef.current = controller;
@@ -194,21 +212,21 @@ export default function WorkspacePage() {
   const handleExpand = () => {
     if (isGenerating) return;
     setIsGenerating(true);
-    setStreamChunk(null);
+    setStreamContent("");
 
     const controller = createSSEStream(
       `/projects/${projectId}/chapters/${activeChapterNum}/expand`,
       {},
-      (chunk) => setStreamChunk(chunk),
+      (chunk) => setStreamContent((current) => current + chunk),
       () => {
         setIsGenerating(false);
-        setStreamChunk(null);
+        setStreamContent("");
         loadChapters();
       },
       (err) => {
         console.error("Expand error:", err);
         setIsGenerating(false);
-        setStreamChunk(null);
+        setStreamContent("");
       },
     );
     abortRef.current = controller;
@@ -308,10 +326,26 @@ export default function WorkspacePage() {
   };
 
   // ── Compute display content ──
-  const displayContent =
-    editorContent + (streamChunk ? streamChunk : "");
+  const displayContent = editorContent + streamContent;
 
   // ── Render ──
+
+  if (loadError) {
+    return (
+      <div className="flex min-h-screen items-center justify-center px-4">
+        <div className="max-w-xl text-center">
+          <h1 className="text-xl font-semibold mb-3">工作台加载失败</h1>
+          <p className="text-sm text-muted-foreground mb-6">{loadError}</p>
+          <div className="flex justify-center gap-3">
+            <Button variant="outline" onClick={() => router.push("/")}>
+              返回项目列表
+            </Button>
+            <Button onClick={() => window.location.reload()}>重试</Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!project) {
     return (
@@ -320,10 +354,6 @@ export default function WorkspacePage() {
       </div>
     );
   }
-
-  const activeOutlineNode = outline.find(
-    (n) => n.chapter_number === activeChapterNum,
-  );
 
   return (
     <div className="flex flex-col h-[calc(100vh-3.5rem)]">
@@ -517,7 +547,6 @@ export default function WorkspacePage() {
             <ChapterEditor
               content={displayContent}
               editable={!isGenerating}
-              streamingChunk={streamChunk}
               onUpdate={(html) => setEditorHtml(html)}
             />
           )}

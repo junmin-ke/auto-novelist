@@ -16,10 +16,16 @@ import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.project import Chapter, ChapterStatus, Project, ProjectStatus
+from app.models.project import (
+    Chapter,
+    ChapterStatus,
+    OrchestrationRun,
+    Project,
+    ProjectStatus,
+)
 from app.services.llm_client import (
     generate_with_tools,
     build_tool_result_message,
@@ -63,6 +69,21 @@ class OrchestrationStatus:
         except asyncio.QueueFull:
             pass  # drop if frontend isn't listening
 
+    def reset_for_start(self) -> None:
+        """Prepare an existing live status object for a new run."""
+        self.phase = 2
+        self.run_status = "starting"
+        self.total_chapters = 0
+        self.completed_chapters = 0
+        self.current_chapter = None
+        self.current_chapter_title = None
+        self.current_action = "Starting orchestration..."
+        self.notification = ""
+        self.errors = []
+        self.started_at = datetime.now()
+        self.completed_at = None
+        self.cancel_requested = False
+
     def to_dict(self) -> dict:
         return {
             "project_id": self.project_id,
@@ -81,10 +102,107 @@ class OrchestrationStatus:
 
 # Global registry (OK for single-user app)
 _orchestration_registry: dict[int, OrchestrationStatus] = {}
+_orchestration_tasks: dict[int, asyncio.Task] = {}
+
+
+def get_or_create_orchestration_status(project_id: int) -> OrchestrationStatus:
+    status = _orchestration_registry.get(project_id)
+    if status is None:
+        status = OrchestrationStatus(project_id=project_id)
+        _orchestration_registry[project_id] = status
+    return status
 
 
 def get_orchestration_status(project_id: int) -> OrchestrationStatus | None:
     return _orchestration_registry.get(project_id)
+
+
+def get_orchestration_task(project_id: int) -> asyncio.Task | None:
+    return _orchestration_tasks.get(project_id)
+
+
+def set_orchestration_task(project_id: int, task: asyncio.Task) -> None:
+    _orchestration_tasks[project_id] = task
+
+
+def clear_orchestration_task(project_id: int, task: asyncio.Task | None = None) -> None:
+    current = _orchestration_tasks.get(project_id)
+    if task is None or current is task:
+        _orchestration_tasks.pop(project_id, None)
+
+
+def status_from_record(record: OrchestrationRun) -> OrchestrationStatus:
+    """Convert a durable status record into its live SSE-aware counterpart."""
+    return OrchestrationStatus(
+        project_id=record.project_id,
+        phase=record.phase,
+        run_status=record.run_status,
+        total_chapters=record.total_chapters,
+        completed_chapters=record.completed_chapters,
+        current_chapter=record.current_chapter,
+        current_chapter_title=record.current_chapter_title,
+        current_action=record.current_action,
+        notification=record.notification or "",
+        errors=list(record.errors or []),
+        started_at=record.started_at,
+        completed_at=record.completed_at,
+    )
+
+
+async def persist_orchestration_status(
+    db: AsyncSession, status: OrchestrationStatus
+) -> None:
+    """Upsert the latest orchestration snapshot in the current transaction."""
+    record = await db.get(OrchestrationRun, status.project_id)
+    if record is None:
+        record = OrchestrationRun(project_id=status.project_id)
+        db.add(record)
+
+    for name in (
+        "phase", "run_status", "total_chapters", "completed_chapters",
+        "current_chapter", "current_chapter_title", "current_action",
+        "notification", "started_at", "completed_at",
+    ):
+        setattr(record, name, getattr(status, name))
+    record.errors = list(status.errors)
+    await db.commit()
+
+
+async def restore_orchestration_registry(db: AsyncSession) -> None:
+    """Restore status snapshots and make interrupted work safe to resume."""
+    records = (await db.execute(select(OrchestrationRun))).scalars().all()
+    interrupted_projects: list[int] = []
+    for record in records:
+        if record.run_status in {"starting", "running", "cancelling"}:
+            record.run_status = "interrupted"
+            record.current_action = "服务曾中断，可从未完成章节继续写作"
+            record.errors = [*(record.errors or []), "服务重启导致编排中断"]
+            interrupted_projects.append(record.project_id)
+        live_status = _orchestration_registry.get(record.project_id)
+        restored_status = status_from_record(record)
+        if live_status is None:
+            _orchestration_registry[record.project_id] = restored_status
+        else:
+            live_status.__dict__.update(
+                {
+                    key: value
+                    for key, value in restored_status.__dict__.items()
+                    if key != "event_queue"
+                }
+            )
+
+    if interrupted_projects:
+        chapters = (
+            await db.execute(
+                select(Chapter).where(
+                    Chapter.project_id.in_(interrupted_projects),
+                    Chapter.status == ChapterStatus.in_progress,
+                )
+            )
+        ).scalars().all()
+        for chapter in chapters:
+            chapter.status = ChapterStatus.failed
+        await db.commit()
 
 
 # ── System prompt (lazy, cached) ──
@@ -110,6 +228,9 @@ class SkillExecutor:
         self.project_id = project_id
         self.status: OrchestrationStatus = _orchestration_registry.get(project_id)  # type: ignore
 
+    async def _persist_status(self) -> None:
+        await persist_orchestration_status(self.db, self.status)
+
     # ── Public API ──
 
     async def execute_full_workflow(self) -> dict:
@@ -119,6 +240,7 @@ class SkillExecutor:
         """
         try:
             self.status.run_status = "running"
+            await self._persist_status()
 
             # Check if outline and characters already exist
             from sqlalchemy import select, func
@@ -171,15 +293,21 @@ class SkillExecutor:
                 "writing_started",
                 total_chapters=self.status.total_chapters,
             )
+            await self._persist_status()
 
             phase3_result = await self.execute_phase_3_serial()
+            if self.status.cancel_requested:
+                raise asyncio.CancelledError
 
             # Phase 4: Validation
             self.status.phase = 4
             self.status.current_action = "校验章节字数..."
             self.status.emit("validation_started")
+            await self._persist_status()
 
             phase4_result = await self.execute_phase_4()
+            if self.status.cancel_requested:
+                raise asyncio.CancelledError
 
             # Done
             self.status.run_status = "completed"
@@ -191,6 +319,7 @@ class SkillExecutor:
                 passed=phase4_result.get("passed", 0),
                 failed=phase4_result.get("failed", 0),
             )
+            await self._persist_status()
 
             return {
                 "status": "completed",
@@ -201,11 +330,13 @@ class SkillExecutor:
         except asyncio.CancelledError:
             self.status.run_status = "cancelled"
             self.status.emit("done", message="写作已被取消")
+            await self._persist_status()
             return {"status": "cancelled"}
         except Exception as e:
             self.status.run_status = "error"
             self.status.errors.append(str(e))
             self.status.emit("done", message=f"错误: {str(e)}")
+            await self._persist_status()
             traceback.print_exc()
             return {"status": "error", "error": str(e)}
 
@@ -358,6 +489,8 @@ class SkillExecutor:
                 )
                 next_ch.status = ChapterStatus.failed
                 await self.db.commit()
+
+            await self._persist_status()
 
         return {
             "chapters_written": chapters_written,
@@ -717,21 +850,29 @@ async def launch_orchestration(
     """
     from app.database import async_session
 
-    # Initialize status tracker
-    status = OrchestrationStatus(
-        project_id=project_id,
-        run_status="running",
-        started_at=datetime.now(),
-    )
-    _orchestration_registry[project_id] = status
+    status = get_or_create_orchestration_status(project_id)
+    status.run_status = "running"
+    status.started_at = status.started_at or datetime.now()
+    status.cancel_requested = False
 
     try:
         async with async_session() as db:
             # Set project to planning if in setup
             project = await db.get(Project, project_id)
-            if project and project.status == ProjectStatus.setup:
-                project.status = ProjectStatus.planning
-                await db.commit()
+            if project:
+                status.total_chapters = project.total_chapters
+                status.completed_chapters = (
+                    await db.scalar(
+                        select(func.count(Chapter.id)).where(
+                            Chapter.project_id == project_id,
+                            Chapter.status == ChapterStatus.completed,
+                        )
+                    )
+                    or 0
+                )
+                if project.status == ProjectStatus.setup:
+                    project.status = ProjectStatus.planning
+            await persist_orchestration_status(db, status)
 
             executor = SkillExecutor(db, project_id)
             executor.status = status
@@ -741,6 +882,8 @@ async def launch_orchestration(
         status.run_status = "error"
         status.errors.append(str(e))
         status.emit("done", message=f"编排错误: {str(e)}")
+        async with async_session() as db:
+            await persist_orchestration_status(db, status)
         traceback.print_exc()
     finally:
         # Clean up registry after a delay (allow frontend to poll final status)

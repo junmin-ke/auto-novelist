@@ -3,7 +3,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Integer, JSON, String, Text, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -74,6 +74,9 @@ class ChapterStatus(str, enum.Enum):
 
 class Chapter(Base):
     __tablename__ = "chapters"
+    __table_args__ = (
+        UniqueConstraint("project_id", "number", name="uq_chapters_project_number"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), nullable=False)
@@ -120,6 +123,13 @@ class Character(Base):
 
 class OutlineNode(Base):
     __tablename__ = "outline_nodes"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "chapter_number",
+            name="uq_outline_nodes_project_chapter_number",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), nullable=False)
@@ -134,3 +144,27 @@ class OutlineNode(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     project: Mapped["Project"] = relationship(back_populates="outline_nodes")
+
+
+class OrchestrationRun(Base):
+    """Durable snapshot of the latest orchestration run for a project."""
+
+    __tablename__ = "orchestration_runs"
+
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    phase: Mapped[int] = mapped_column(Integer, default=2)
+    run_status: Mapped[str] = mapped_column(String(32), default="idle", index=True)
+    total_chapters: Mapped[int] = mapped_column(Integer, default=0)
+    completed_chapters: Mapped[int] = mapped_column(Integer, default=0)
+    current_chapter: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    current_chapter_title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    current_action: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    notification: Mapped[str] = mapped_column(Text, default="")
+    errors: Mapped[list] = mapped_column(JSON, default=list)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
